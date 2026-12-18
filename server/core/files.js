@@ -65,3 +65,21 @@ export async function receiveFile(req, file, limit, tooBig) {
     throw err;
   }
 }
+
+// Video for a player (the brain viewer, chat previews). Browsers fetch video in byte ranges to
+// seek (and Safari won't play without them), so one "bytes=start-end" range is honoured with a
+// 206. Several ranges, or one past the end, get 416; no Range header gets the whole file.
+export function videoResponse(file, type, size, range) {
+  const base = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache' };
+  if (!range) return { status: 200, headers: { ...base, 'Content-Length': size }, write: streamFile(file) };
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+  let start = m && m[1] !== '' ? Number(m[1]) : null;
+  let end = m && m[2] !== '' ? Number(m[2]) : null;
+  if (m && start === null && end !== null) { start = Math.max(0, size - end); end = size - 1; } // the last N bytes
+  if (!m || start === null || start >= size || (end !== null && end < start)) {
+    return { status: 416, headers: { ...base, 'Content-Range': `bytes */${size}`, 'Content-Length': 0 }, write: async (res) => res.end() };
+  }
+  end = end === null ? size - 1 : Math.min(end, size - 1);
+  return { status: 206, headers: { ...base, 'Content-Length': end - start + 1, 'Content-Range': `bytes ${start}-${end}/${size}` },
+    write: streamFile(file, { start, end }) };
+}

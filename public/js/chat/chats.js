@@ -45,7 +45,8 @@ export async function startChats() {
       if (reconnected) pwa.reset();
       pwa.reportFront(true); // a new socket starts out "not in front" on the server
       for (const id of state.transcripts.keys()) if (id !== state.current) state.transcripts.delete(id);
-      if (state.current) send({ t: 'open', chatId: state.current });
+      // from: a long chat scrolled back keeps the earlier chunks it had loaded.
+      if (state.current) send({ t: 'open', chatId: state.current, from: state.transcripts.get(state.current)?.start || undefined });
       else if (state.pending) { state.pending = null; settleUnsent(null, []); }
     }
   });
@@ -59,6 +60,7 @@ function makeTranscript(chatId, loading = false) {
     onAnswer: (reqId, result) => send({ t: 'answer', chatId, reqId, result }),
     onEdit: (uuid, text) => editMessage(chatId, uuid, text),
     onLoadFull: () => loadFullHistory(chatId),
+    onOlder: (before) => send({ t: 'older', chatId, before }),
     onChange: () => { if (chatId === state.current && t.el.isConnected) { stick(); updatePresence(); } }
   });
   return t;
@@ -96,7 +98,7 @@ function onServer(m) {
     case 'history': {
       const old = state.transcripts.get(m.chatId);
       const t = makeTranscript(m.chatId);
-      t.loadHistory(m.messages);
+      t.loadHistory(m.messages, m.more || null);
       t.setBusy(m.state === 'running');
       state.transcripts.set(m.chatId, t);
       state.chatState.set(m.chatId, m.state);
@@ -106,6 +108,20 @@ function onServer(m) {
         updatePresence();
       }
       settleUnsent(m.chatId, m.delivered || []);
+      return;
+    }
+    // An earlier chunk of a long chat the reader scrolled up to. It goes in above, and the view
+    // keeps its distance from the end, so what the reader is looking at stays put. If the message
+    // it was asked before has gone (a rewind), the chat reloads instead.
+    case 'history_older': {
+      const t = state.transcripts.get(m.chatId);
+      if (!t || t.more !== m.before) return;
+      if (m.reset) { send({ t: 'open', chatId: m.chatId }); return; }
+      const box = els.transcript, shown = t.el.isConnected, fromEnd = box.scrollHeight - box.scrollTop;
+      t.prependHistory(m.messages || [], m.more || null);
+      // Scroll anchoring may have kept the place already; otherwise it's set here.
+      const want = box.scrollHeight - fromEnd;
+      if (shown && Math.abs(box.scrollTop - want) > 1) box.scrollTo({ top: want, behavior: 'instant' });
       return;
     }
     case 'chats_changed':
@@ -153,7 +169,8 @@ function onServer(m) {
     case 'interjected': t?.placeQueued(m.uuid); break;
     case 'interjection_dropped': t?.dropQueued(m.uuid); restoreDropped(m); break;
     case 'notice': t?.addNotice(m.message); break;
-    case 'rewound': t?.rewind(m.uuid); break;
+    // A rewind to a message further up than this tab has loaded empties what it shows: reload.
+    case 'rewound': if (t?.rewind(m.uuid) === false && t.more) send({ t: 'open', chatId: m.chatId }); break;
     case 'state':
       state.chatState.set(m.chatId, m.state);
       t?.setBusy(m.state === 'running');

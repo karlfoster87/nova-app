@@ -238,3 +238,47 @@ a.file-name:hover { text-decoration: underline; color: var(--accent); }
 .summary-meta { margin: 0; font-size: 12px; }
 .summary-text { max-height: min(60vh, 520px); overflow-y: auto; padding-right: 6px; }
 .confirm-message { margin: 0; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ---- Long chats: the row that loads earlier messages (v0.16) ---------------------- */
+.history-more { display: flex; justify-content: center; margin: 4px 0 18px; }
+.history-more button { background: none; border: 1px dashed var(--line-bright); border-radius: var(--r-sm); padding: 6px 14px; font: inherit; font-size: 12px; color: var(--muted); cursor: pointer; }
+.history-more button:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); }
+.history-more button:disabled { cursor: default; }
+
+/* ---- Pictures and videos a turn made (chat/media.js) ------------------------------ */
+details.media-block { border-color: transparent; border-left: 2px solid var(--accent); background: var(--accent-soft); margin: 12px 0; }
+details.media-block > summary { color: var(--accent); font-weight: 700; text-transform: uppercase; letter-spacing: 0.14em; font-size: 11px; }
+details.media-block .body { border-color: var(--accent-soft); padding: 10px 12px 12px; }
+.media-strip { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: center; gap: 10px; }
+.media-tile { margin: 0; width: min(260px, 100%); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--raised); overflow: hidden; display: flex; flex-direction: column; }
+.media-tile.video { width: min(360px, 100%); }
+.media-open { display: block; border: 0; padding: 0; background: var(--void); cursor: zoom-in; }
+.media-tile img, .media-tile video { display: block; width: 100%; height: auto; max-height: 240px; object-fit: contain; background: var(--void); }
+.media-open:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.media-tile figcaption { display: flex; align-items: center; gap: 8px; padding: 4px 4px 4px 10px; font-size: 11.5px; color: var(--muted); min-height: 30px; }
+.media-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.media-size { padding-right: 6px; white-space: nowrap; }
+.media-tile .icon-btn { padding: 4px; }
+.media-tile .icon-btn svg { width: 16px; height: 16px; }
+
+/* The full-window viewer */
+.media-viewer { width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; background: var(--void); color: var(--ink); display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+.media-viewer:not([open]) { display: none; }
+.media-viewer::backdrop { background: rgb(1 4 10 / 0.6); }
+/* The bar sits at the bottom: in the installed desktop app the window's own buttons cover the top
+   corner (window-controls-overlay), and a phone's thumb reaches it there. */
+.media-bar { grid-row: 2; display: flex; align-items: center; gap: 10px; padding: 8px 10px max(8px, env(safe-area-inset-bottom)) 16px; border-top: 1px solid var(--line); background: var(--panel); }
+.media-stage { grid-row: 1; }
+.media-viewer-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.media-tools { display: flex; align-items: center; gap: 2px; }
+.media-zoom { min-width: 48px; text-align: center; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.media-zoom:empty { display: none; }
+.media-stage { position: relative; overflow: hidden; touch-action: none; cursor: grab; user-select: none; }
+.media-stage.dragging { cursor: grabbing; }
+.media-stage img { position: absolute; left: 0; top: 0; transform-origin: 0 0; max-width: none; image-rendering: auto; }
+.media-stage .media-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.media-viewer > .icon-btn { position: absolute; top: 50%; transform: translateY(-50%); background: var(--shade); color: var(--ink); padding: 10px; }
+.media-viewer > .media-prev { left: 10px; }
+.media-viewer > .media-next { right: 10px; }
+.media-viewer > .icon-btn[hidden] { display: none; }
+.prose img.media-embed { display: block; margin: 0 auto; max-width: min(100%, 520px); max-height: 420px; height: auto; border-radius: var(--r-sm); background: var(--void); cursor: zoom-in; }

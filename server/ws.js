@@ -1,6 +1,6 @@
 // The WebSocket: one per browser tab, signed in with the same cookie as the HTTP API and
 // origin-checked to stop cross-site hijacking. Browsers send chat actions here (new, open,
-// send, edit, full_history, answer, mode, interrupt, front); the server pushes chat events, meta and notices to every
+// older, send, edit, full_history, answer, mode, interrupt, front); the server pushes chat events, meta and notices to every
 // tab of the profile through hub.js. See the wiki's websocket-protocol page for each message.
 // Proxies such as Cloudflare Tunnel close a socket that's quiet for a minute or two, and a phone
 // that sleeps leaves sockets that never close, so both ends keep a heartbeat: browsers send
@@ -12,7 +12,7 @@ import { sameOrigin } from './http/respond.js';
 import { profileFrom } from './accounts/auth.js';
 import { publicMeta } from './claude/meta.js';
 import { existingRunner, PERMISSION_MODES, EFFORTS } from './chat/runner.js';
-import { ownedChat, createChat, sendMessage, editMessage, loadFullHistory, changeMode, openChat } from './chat/chats.js';
+import { ownedChat, createChat, sendMessage, editMessage, loadFullHistory, changeMode, openChat, olderMessages } from './chat/chats.js';
 
 export function attachSockets(server) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
@@ -60,11 +60,17 @@ async function handle(profile, ws, raw) {
     case 'new':
       return reply({ t: 'created', chatId: createChat(profile, { model, effort, categoryId: m.categoryId }) });
     case 'open': {
-      const chat = await openChat(profile, m.chatId);
+      const chat = await openChat(profile, m.chatId, typeof m.from === 'string' ? m.from : null);
       if (!chat) return reply({ t: 'error', message: 'Chat not found.' });
-      reply({ t: 'history', chatId: m.chatId, messages: chat.messages, state: chat.state, delivered: chat.delivered });
+      reply({ t: 'history', chatId: m.chatId, messages: chat.messages, more: chat.more, state: chat.state, delivered: chat.delivered });
       for (const p of chat.replay) reply(p);
       return;
+    }
+    // The reader scrolled up a long chat: the chunk before the first message the tab shows.
+    case 'older': {
+      if (!ownedChat(profile, m.chatId)) return reply({ t: 'error', message: 'Chat not found.' });
+      const chunk = await olderMessages(profile, m.chatId, m.before);
+      return reply({ t: 'history_older', chatId: m.chatId, before: m.before, ...chunk });
     }
     case 'send':
     case 'edit':

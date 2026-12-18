@@ -4,7 +4,7 @@
 import { hub } from '../core/hub.js';
 import { UserError } from '../core/errors.js';
 import { readJson, sendStream } from '../http/respond.js';
-import { listChats, updateChat, deleteChat, chatSummary } from '../chat/chats.js';
+import { listChats, updateChat, deleteChat, chatSummary, chatMedia, chatMediaFile } from '../chat/chats.js';
 import { listCategories, createCategory, renameCategory, moveCategory, deleteCategory } from '../chat/categories.js';
 import { saveUpload, discardUpload, openUpload } from '../chat/uploads.js';
 import { commandsFor } from '../chat/commands.js';
@@ -12,6 +12,7 @@ import { commandsFor } from '../chat/commands.js';
 const UUID = '([0-9a-f-]{36})';
 const CHAT = new RegExp(`^/api/chats/${UUID}$`);
 const CHAT_SUMMARY = new RegExp(`^/api/chats/${UUID}/summary$`);
+const CHAT_MEDIA = new RegExp(`^/api/chats/${UUID}/media$`);
 const CATEGORY = new RegExp(`^/api/categories/${UUID}$`);
 const CATEGORY_MOVE = new RegExp(`^/api/categories/${UUID}/move$`);
 const UPLOAD = new RegExp(`^/api/uploads/${UUID}$`);
@@ -21,6 +22,12 @@ export default function chatRoutes(api) {
   api.patch(CHAT, async ({ req, profile, params: [id] }) => { updateChat(profile, id, await readJson(req)); return { ok: true }; });
   api.delete(CHAT, ({ profile, params: [id] }) => { deleteChat(profile, id); return { ok: true }; });
   api.get(CHAT_SUMMARY, ({ profile, params: [id] }) => chatSummary(profile, id));
+
+  // Pictures and videos a chat's turns made or saved: which of the paths can be shown (POST, so
+  // a long list fits), then each one, in byte ranges for a video player.
+  api.post(CHAT_MEDIA, async ({ req, profile, params: [id] }) => chatMedia(profile, id, (await readJson(req, 2e5)).paths));
+  api.get(CHAT_MEDIA, async ({ req, res, url, profile, params: [id] }) =>
+    sendStream(res, await chatMediaFile(profile, id, url.searchParams.get('path'), req.headers.range)));
 
   // Slash commands for the composer's suggestions, from the open chat when chatId names one.
   api.get('/api/commands', async ({ url, profile }) => {

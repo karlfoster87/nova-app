@@ -9,7 +9,9 @@ import { UserError } from '../core/errors.js';
 
 const require = createRequire(import.meta.url);
 const METHODS = { claudeai: '--claudeai', console: '--console' };
-const LINK_WAIT = 20_000, CODE_WAIT = 60_000, FLOW_LIFE = 10 * 60_000;
+// Exchanging the code and setting up the account can take a while, and Node's own
+// request timeout (five minutes) has to stay longer than CODE_WAIT.
+const LINK_WAIT = 20_000, CODE_WAIT = 3 * 60_000, FLOW_LIFE = 10 * 60_000;
 
 // The same binary the SDK runs: its platform package, and on Linux the glibc build
 // first unless this runtime has no glibc (as the SDK decides).
@@ -96,8 +98,10 @@ export async function submitCode(input) {
   if (flow === f) { clearTimeout(f.timer); flow = null; }
   if (exit === 0) return;
   if (exit === 'timeout') f.proc.kill();
-  const said = exit === 'timeout' ? 'Claude Code didn\'t answer within a minute.' : lastLine(f.output) || `Claude Code stopped (exit ${exit}).`;
-  console.error('Claude sign-in failed:', said);
+  const said = exit === 'timeout' ? 'Claude Code didn\'t answer within three minutes.' : lastLine(f.output) || `Claude Code stopped (exit ${exit}).`;
+  // The whole output shows which step it stopped at. It never holds the token, which
+  // Claude Code writes straight to its credentials file.
+  console.error('Claude sign-in failed:', said, 'Output after the code:', plain(f.output).trim() || '(none)');
   throw new UserError(`Sign-in didn't work: ${said} Start again and paste the whole code.`, 400);
 }
 

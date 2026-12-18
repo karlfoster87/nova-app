@@ -5,6 +5,7 @@
 // them all in turn.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { deleteSession } from '@anthropic-ai/claude-agent-sdk';
 import { config, CLAUDE_DIR, OLD_CLAUDE_DIR } from '../core/config.js';
@@ -12,10 +13,15 @@ import { q } from '../core/db.js';
 import { hub } from '../core/hub.js';
 import { UserError } from '../core/errors.js';
 import { isAdmin } from '../accounts/profiles.js';
+import { can } from '../accounts/access.js';
+import { within, toRel } from '../core/paths.js';
+import { disposition, streamFile, videoResponse } from '../core/files.js';
+import { root as brainRoot, resolve as brainResolve, IMAGES, VIDEOS, extOf } from '../brain/resolve.js';
+import { folderPaths } from './permissions.js';
 import { signedIn } from '../claude/meta.js';
 import { runnerFor, existingRunner, stopRunner, stateOf } from './runner.js';
 import { categoryIdFor } from './categories.js';
-import { claimUploads, messageContent } from './uploads.js';
+import { claimUploads, messageContent, uploadsDir } from './uploads.js';
 import { sessionEntries, sessionMessages, sessionOf, pastSessions, startsFresh, freshAfter, currentHandoff, coldHandoff,
   continuedBlock, isContinuedBlock, isToolResult } from './handoff.js';
 
@@ -286,18 +292,143 @@ export function changeMode(profile, row, mode) {
 // still waiting for an answer, sub-agents still running). Null if it isn't this profile's.
 // A chat continued from handoffs lists each session's messages in turn, with a nova_continued
 // marker where each fresh session begins; the last one can load the full history.
-export async function openChat(profile, id) {
+// A long chat opens with only its newest messages (more names where the rest begin); the tab
+// asks for earlier ones (olderMessages) as the reader scrolls up. from: a tab reopening after an
+// outage asks again for everything from where its earlier chunks began.
+export async function openChat(profile, id, from = null) {
   const row = ownedChat(profile, id);
   if (!row) return null;
+  const all = await chatMessages(row, true);
+  const start = from ? all.findIndex((m) => m.uuid === from) : -1;
+  const { messages, more } = start >= 0 ? { messages: all.slice(start), more: start > 0 ? from : null } : chunkBefore(all, null);
+  const runner = existingRunner(profile, id);
+  return { messages, more, state: preparing.has(id) ? 'running' : stateOf(id), delivered: delivered.get(id) || [],
+    replay: [...(runner?.pendingRequests() || []), ...(runner?.runningTasks() || []), ...(runner?.queuedEchoes() || [])] };
+}
+
+// ---- History in chunks ---------------------------------------------------------
+// Rendering thousands of messages at once made long chats slow to open, so they arrive in
+// chunks of about HISTORY_CHUNK messages. A chunk always starts where the user wrote something
+// (or a fresh session began), so each one is whole turns and a tool's result stays with its call.
+// Chunks are found by the uuid of the first message already shown, which stays put while the
+// chat grows at the end; a rewind can remove it, and then the tab reloads the chat.
+
+const HISTORY_CHUNK = 120;
+const HISTORY_KEEP_MS = 2 * 60_000;
+const histories = new Map(); // chatId -> { at, messages }: the last full read, for the chunks after it
+
+async function chatMessages(row, fresh = false) {
+  const kept = histories.get(row.id);
+  if (!fresh && kept && Date.now() - kept.at < HISTORY_KEEP_MS) return kept.messages;
   const chain = [...pastSessions(row), sessionOf(row)];
   const messages = [];
   for (const [i, session] of chain.entries()) {
     if (i) messages.push({ type: 'nova_continued', uuid: `continued-${session}`, canLoad: i === chain.length - 1 });
     messages.push(...await sessionMessages(session));
   }
-  const runner = existingRunner(profile, id);
-  return { messages, state: preparing.has(id) ? 'running' : stateOf(id), delivered: delivered.get(id) || [],
-    replay: [...(runner?.pendingRequests() || []), ...(runner?.runningTasks() || []), ...(runner?.queuedEchoes() || [])] };
+  for (const [id, h] of histories) if (Date.now() - h.at >= HISTORY_KEEP_MS) histories.delete(id);
+  histories.set(row.id, { at: Date.now(), messages });
+  return messages;
+}
+
+const startsTurn = (m) => m.type === 'nova_continued' ||
+  (m.type === 'user' && !m.parent_tool_use_id && !isToolResult(m.message?.content));
+
+// The chunk ending just before the message `before` (the end when null), or null if that
+// message is no longer in the chat.
+function chunkBefore(all, before) {
+  const end = before == null ? all.length : all.findIndex((m) => m.uuid === before);
+  if (end < 0) return null;
+  let start = Math.max(0, end - HISTORY_CHUNK);
+  while (start > 0 && !startsTurn(all[start])) start--;
+  return { messages: all.slice(start, end), more: start > 0 ? all[start].uuid : null };
+}
+
+// Earlier messages for a tab scrolling up a long chat: { messages, more }, or { reset: true }
+// when the message it scrolled up to has gone (a rewind), so it should reopen the chat.
+export async function olderMessages(profile, id, before) {
+  const row = requireChat(profile, id);
+  const chunk = chunkBefore(await chatMessages(row), String(before || '')) ||
+    chunkBefore(await chatMessages(row, true), String(before || ''));
+  return chunk || { reset: true };
+}
+
+// ---- Pictures and videos in a chat -------------------------------------------------
+// A turn that made or saved an image or video shows a preview of it (public/js/chat/media.js
+// finds the paths in what Nova wrote and its tools did). A path is shown only from the brain,
+// as the brain viewer would show it to this profile, from one of the profile's extra folders or
+// its own uploads folder (Nova sometimes saves beside an attachment),
+// or from the system's temp folder when this chat's own history names it, since temp files
+// aren't anyone's in particular.
+
+const MEDIA_TYPES = { ...IMAGES, ...VIDEOS };
+
+// Git Bash and Claude Code's own shell write Windows paths their way (/c/Users/…, /tmp/…).
+function nativePath(p) {
+  if (process.platform !== 'win32') return p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p;
+  let m = /^\/([a-zA-Z])(\/.*)?$/.exec(p);
+  if (m) return `${m[1].toUpperCase()}:${m[2] || '/'}`;
+  m = /^\/tmp(\/.*)?$/.exec(p);
+  if (m) return path.join(os.tmpdir(), m[1] || '');
+  return p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p;
+}
+
+const realOf = (p) => { try { return fs.realpathSync.native(p); } catch { return null; } };
+
+// { abs, type, size, name } for a path this profile may see in this chat, else null.
+async function mediaFile(profile, row, input) {
+  const raw = String(input || '').trim();
+  if (!raw || raw.length > 1000 || raw.includes('\0')) return null;
+  const type = MEDIA_TYPES[extOf(raw)];
+  if (!type) return null;
+  const p = nativePath(raw.replace(/\\/g, '/'));
+  const brain = brainRoot();
+  const lexical = path.resolve(brain, p); // Nova works in the brain, so a relative path is from there
+  const real = realOf(lexical);
+  if (!real) return null;
+  let abs = null;
+  if (within(real, brain)) {
+    if (!can(profile, 'brain', 'read')) return null;
+    try { abs = brainResolve(profile, toRel(brain, lexical)).abs; } catch { return null; }
+  } else if ([...folderPaths(profile), uploadsDir(profile)].some((dir) => { const r = realOf(dir); return r && within(real, r); })) abs = real;
+  else {
+    const tmp = realOf(os.tmpdir());
+    if (!tmp || !within(real, tmp) || !await mentions(row, raw)) return null;
+    abs = real;
+  }
+  let st;
+  try { st = fs.statSync(abs); } catch { return null; }
+  if (!st.isFile() || MEDIA_TYPES[extOf(abs)] !== type) return null;
+  return { abs, type, size: st.size, name: path.basename(abs) };
+}
+
+// Whether the chat's saved history names this path (as written, so the JSON-escaped form).
+async function mentions(row, raw) {
+  const needle = JSON.stringify(raw).slice(1, -1);
+  const has = (messages) => JSON.stringify(messages).includes(needle);
+  return has(await chatMessages(row)) || has(await chatMessages(row, true));
+}
+
+// Which of the paths a turn mentioned are pictures or videos the browser can show.
+export async function chatMedia(profile, id, paths) {
+  const row = requireChat(profile, id);
+  if (!Array.isArray(paths) || paths.length > 200) throw new UserError('Send up to 200 paths at a time.', 400);
+  const files = {};
+  for (const p of new Set(paths.filter((x) => typeof x === 'string'))) {
+    const f = await mediaFile(profile, row, p);
+    if (f) files[p] = { kind: f.type.startsWith('video/') ? 'video' : 'image', name: f.name, size: f.size };
+  }
+  return { files };
+}
+
+// One of them, streamed: an image whole, a video in byte ranges for the player.
+export async function chatMediaFile(profile, id, input, range) {
+  const row = requireChat(profile, id);
+  const f = await mediaFile(profile, row, input);
+  if (!f) throw new UserError('That picture or video isn\'t available.', 404);
+  if (f.type.startsWith('video/')) return videoResponse(f.abs, f.type, f.size, range);
+  return { headers: { 'Content-Type': f.type, 'Content-Length': f.size, 'Cache-Control': 'no-cache', 'Content-Disposition': disposition(f.name, true) },
+    write: streamFile(f.abs) };
 }
 
 // Transcripts written before Nova had its own Claude folder are copied in, so older chats keep

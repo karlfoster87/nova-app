@@ -3,6 +3,7 @@
 // every runner; chats.js decides when to start one.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { config, agentEnv, profileDir } from '../core/config.js';
 import { q } from '../core/db.js';
@@ -14,6 +15,7 @@ import { uploadsDir } from './uploads.js';
 import { novaServer, READ_TOOLS, describeCall } from './tools.js';
 import { HANDOFF_REQUEST, warmHandoff, usageTokens, bigChat, sessionOf, cutFor } from './handoff.js';
 import { can } from '../accounts/access.js';
+import { within } from '../core/paths.js';
 import { soulPrompt } from '../soul/soul.js';
 import { pushChatEvent } from '../push/notify.js';
 import { emailNote } from '../email/email.js';
@@ -81,6 +83,19 @@ const trimHook = async (input) => {
   const max = Number(config.chats.maxToolResultChars);
   const updatedToolOutput = max > 0 ? trimOutput(input.tool_name, input.tool_response, max) : null;
   return updatedToolOutput ? { hookSpecificOutput: { hookEventName: 'PostToolUse', updatedToolOutput } } : {};
+};
+
+// Attachments are read from Nova's uploads folder, so Nova tended to save what it made beside
+// them, where the user can't reach it. Its file tools may not write there; the refusal sends
+// it to the brain instead. (A shell command could still, so the system prompt says it too.)
+const UPLOADS_ROOT = path.dirname(uploadsDir('x'));
+const WRITE_TOOLS = 'Write|Edit|MultiEdit|NotebookEdit';
+const uploadsHook = async (input) => {
+  const target = input.tool_input?.file_path || input.tool_input?.notebook_path;
+  if (typeof target !== 'string' || !within(path.resolve(config.paths.brainDir, target), UPLOADS_ROOT)) return {};
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+    permissionDecisionReason: 'Nova\'s uploads folder holds the user\'s attachments and the user can\'t open files there. ' +
+      'Save files for the user in the brain instead (a fitting folder, or this profile\'s notes folder).' } };
 };
 
 // ---- The Train of Thought and Heartbeat ----------------------------------------------
@@ -179,6 +194,14 @@ export class ChatRunner { // exported for scripts/ws-smoke.js; chats.js goes thr
           'say you are Nova, running on Anthropic\'s Claude through Claude Code. ' +
           `You are working under the "${profile}" profile. ` +
           `Notes specific to this profile live in ${profileDir(profile)}; read them when context about the profile would help.` +
+          // The chat previews pictures and videos its turns name (chats.js chatMedia).
+          ' The chat shows pictures and videos you make (PNG, JPEG, GIF, WebP, AVIF, MP4, WebM, MOV; not SVG): name the file\'s path ' +
+          'in your reply, or embed it as a markdown image with that path, and it appears under your reply where the user can zoom in. ' +
+          'This works for files in the brain (save there by default, so the user can find them later), in the system temp folder, ' +
+          'or in this profile\'s extra folders. Never say the chat can\'t show local files. ' +
+          'Save every file meant for the user (pictures, documents, exports) in the brain, in a fitting folder or this profile\'s ' +
+          'notes folder, never in Nova\'s own data folder: its uploads folder only holds the user\'s attachments for you to read, ' +
+          'and the user can\'t open files there.' +
           (buildsApps(profile) ? appsNote() : '') +
           (keepsThoughts(profile) ? thoughtNote(profile) : '') +
           emailNote(profile) + // email work: Nova's own Outlook tools first, a connector only where they fall short
@@ -188,6 +211,7 @@ export class ChatRunner { // exported for scripts/ws-smoke.js; chats.js goes thr
       includePartialMessages: true,
       canUseTool: (toolName, input, opts) => (background ? this.decideUnattended(toolName, input, opts) : this.askPermission(toolName, input, opts)),
       hooks: {
+        PreToolUse: [{ matcher: WRITE_TOOLS, hooks: [uploadsHook] }],
         PostToolUse: [{ matcher: 'Bash|Read', hooks: [trimHook] }, ...(keepsThoughts(profile) && !background ? [{ matcher: 'Bash', hooks: [commitHook] }] : [])]
       }
     };

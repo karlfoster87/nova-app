@@ -230,6 +230,7 @@ async function run() {
   const noSummary = await http('GET', `/api/chats/${id}/summary`, { cookie: a });
   check(noSummary.status === 404 && /no summary yet/.test(noSummary.data?.error || ''), 'a chat without a summary says so');
   check((await http('GET', `/api/chats/${id}/summary`, { cookie: b })).status === 404, 'another profile can\'t read a chat\'s summary');
+  await chunksAndMedia(wsA, wsB, a, b, id);
 
   // Categories reorder per profile
   const cats = [];
@@ -659,6 +660,83 @@ async function apps(a, b, c) {
   check((await http('GET', '/api/apps', { cookie: a })).data?.apps?.find((x) => x.slug === 'smoke-tools')?.backend === true, 'a renamed app keeps its backend setting');
   check((await http('DELETE', '/api/apps/smoke-tools', { cookie: a })).status === 200 && !fs.existsSync(path.join(appsDir, 'smoke-tools')) &&
     fs.readdirSync(path.join(appsDir, '.trash')).some((n) => n.startsWith('smoke-tools-')), 'deleting an app moves it to the trash');
+}
+
+// v0.16: a long chat opens with its newest messages and pages back in whole turns; pictures
+// and videos its turns named are shown from the brain, or from temp files only the chat named.
+// The chat's transcript is written here in Claude Code's format, so no prompt is sent.
+async function chunksAndMedia(wsA, wsB, a, b, id) {
+  const project = path.join(tmp, 'claude', 'projects', fs.realpathSync.native(brainDir).replace(/[^a-zA-Z0-9]/g, '-'));
+  fs.mkdirSync(project, { recursive: true });
+  const gen = path.join(tmp, 'gen');
+  fs.mkdirSync(gen, { recursive: true });
+  const made = path.join(gen, 'made.png'), secret = path.join(gen, 'secret.png');
+  for (const f of [made, secret]) fs.writeFileSync(f, 'not really a png');
+  const uploaded = path.join(tmp, 'uploads', 'smoke-a', 'meme.png'), theirs = path.join(tmp, 'uploads', 'smoke-b', 'meme.png');
+  for (const f of [uploaded, theirs]) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, 'png'); }
+  put('pics/cat.png', 'png bytes');
+  put('pics/clip.webm', '0123456789');
+  put('node_modules/pkg/hidden.png', 'hidden');
+  const lines = [], uuids = [];
+  let parent = null;
+  const add = (type, content) => {
+    const uuid = crypto.randomUUID();
+    lines.push(JSON.stringify({ parentUuid: parent, isSidechain: false, type, message: { role: type, content }, uuid,
+      timestamp: new Date().toISOString(), sessionId: id, cwd: brainDir, userType: 'external', version: '2.0.0' }));
+    uuids.push(uuid);
+    parent = uuid;
+  };
+  for (let i = 0; i < 100; i++) {
+    add('user', `question ${i}`);
+    add('assistant', [{ type: 'tool_use', id: `tool-${i}`, name: 'Bash', input: { command: `make-image --out ${i === 99 ? made : 'pics/cat.png'}` } }]);
+    add('user', [{ type: 'tool_result', tool_use_id: `tool-${i}`, content: 'done' }]);
+    add('assistant', [{ type: 'text', text: `answer ${i}, saved to \`pics/clip.webm\`` }]);
+  }
+  fs.writeFileSync(path.join(project, `${id}.jsonl`), lines.join('\n') + '\n');
+
+  wsA.send(JSON.stringify({ t: 'open', chatId: id }));
+  const first = await next(wsA, (m) => m.t === 'history' && m.chatId === id && m.messages.length).catch(() => null);
+  const startsAt = (m) => m?.messages?.[0]?.type === 'user' && typeof m.messages[0].message.content === 'string';
+  check(first && first.messages.length < 400 && first.messages.at(-1)?.uuid === uuids.at(-1) && typeof first.more === 'string' && startsAt(first),
+    'a long chat opens with its newest messages, starting at something the user wrote, and says there are more');
+  let got = first?.messages || [], more = first?.more, pages = 0, whole = true;
+  while (more && pages++ < 10) {
+    wsA.send(JSON.stringify({ t: 'older', chatId: id, before: more }));
+    const chunk = await next(wsA, (m) => m.t === 'history_older' && m.before === more).catch(() => null);
+    if (!chunk?.messages?.length || !startsAt(chunk)) { whole = false; break; }
+    got = [...chunk.messages, ...got];
+    more = chunk.more;
+  }
+  check(whole && pages > 1 && got.map((m) => m.uuid).join() === uuids.join(), 'scrolling back pages through the whole chat in order, in whole turns');
+  wsA.send(JSON.stringify({ t: 'older', chatId: id, before: crypto.randomUUID() }));
+  check((await next(wsA, (m) => m.t === 'history_older' && m.reset).catch(() => null)) !== null, 'paging back from a message that has gone asks the tab to reload');
+  wsA.send(JSON.stringify({ t: 'open', chatId: id, from: uuids[0] }));
+  const again = await next(wsA, (m) => m.t === 'history' && m.chatId === id && m.messages.length === uuids.length).catch(() => null);
+  check(again?.more === null, 'reopening after an outage keeps the earlier messages the tab had loaded');
+  wsB.send(JSON.stringify({ t: 'older', chatId: id, before: uuids.at(-1) }));
+  check((await next(wsB, (m) => m.t === 'error').catch(() => null))?.message === 'Chat not found.', 'another profile can\'t page back through a chat');
+
+  const ask = (paths, cookie = a) => http('POST', `/api/chats/${id}/media`, { cookie, body: { paths } });
+  const found = (await ask(['pics/cat.png', path.join(brainDir, 'pics', 'cat.png'), 'pics/clip.webm', made, secret,
+    'node_modules/pkg/hidden.png', 'notes/a.md', '../outside.png', path.join(extra, 'nothing.png'), uploaded, theirs])).data?.files || {};
+  check(found['pics/cat.png']?.kind === 'image' && found[path.join(brainDir, 'pics', 'cat.png')]?.kind === 'image' && found['pics/clip.webm']?.kind === 'video',
+    'pictures and videos in the brain are found by relative or full path');
+  check(found[made]?.kind === 'image' && !found[secret], 'a temp file shows only when the chat named it');
+  check(found[uploaded]?.kind === 'image' && !found[theirs], 'a picture in the profile\'s own uploads folder shows, another profile\'s doesn\'t');
+  check(Object.keys(found).length === 5, 'hidden brain files, other file types and paths outside are left out');
+  check((await ask(['pics/cat.png'], b)).status === 404, 'another profile can\'t look for pictures in a chat');
+  check((await http('POST', `/api/chats/${id}/media`, { cookie: a, origin: 'http://evil.example', body: { paths: [] } })).status === 403, 'cross-origin media lookups are refused');
+  const fetchMedia = (p, { cookie = a, range } = {}) => fetch(`${base}/api/chats/${id}/media?path=${encodeURIComponent(p)}`,
+    { headers: { Cookie: cookie, ...(range ? { Range: range } : {}) }, redirect: 'manual' });
+  const img = await fetchMedia('pics/cat.png');
+  check(img.status === 200 && img.headers.get('content-type') === 'image/png' && (await img.text()) === 'png bytes', 'a picture in a chat is served');
+  const vid = await fetchMedia('pics/clip.webm', { range: 'bytes=2-4' });
+  check(vid.status === 206 && (await vid.text()) === '234', 'a video in a chat streams in byte ranges');
+  check((await fetchMedia(made)).status === 200 && (await fetchMedia(secret)).status === 404, 'a temp file the chat didn\'t name isn\'t served');
+  check((await fetchMedia('pics/cat.png', { cookie: b })).status === 404, 'another profile can\'t fetch a chat\'s pictures');
+  // The brain checks later count its files.
+  fs.rmSync(path.join(brainDir, 'pics'), { recursive: true, force: true });
+  fs.rmSync(path.join(brainDir, 'node_modules', 'pkg', 'hidden.png'), { force: true });
 }
 
 // Brain video: streamed in byte ranges for the viewer's player. smoke-c has no brain access.

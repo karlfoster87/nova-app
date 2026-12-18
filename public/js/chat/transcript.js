@@ -7,6 +7,7 @@ import { renderMarkdown } from '../lib/markdown.js';
 import { fileChip } from '../lib/widgets.js';
 import { confirmDialog } from '../lib/dialog.js';
 import { toolLabel } from '../lib/format.js';
+import { mediaPaths, inputPaths, showTurnMedia, LOOK_ONLY, embedLocal, showEmbeds } from './media.js';
 
 // The manifest a message with attachments carries (server/chat/uploads.js messageContent),
 // turned back into files for capsules: "- name (size, type) [id]: path".
@@ -45,8 +46,11 @@ function copyButton(pre) {
   });
   return btn;
 }
-function setProse(el, text) {
-  el.innerHTML = renderMarkdown(text);
+// chatId: markdown images of local files show through the chat's media route (media.js); without
+// one (text still streaming in) they show as their alt text until the reply is complete.
+function setProse(el, text, chatId = null) {
+  el.innerHTML = renderMarkdown(embedLocal(text, chatId));
+  if (chatId) showEmbeds(el);
   for (const pre of el.querySelectorAll('pre')) {
     const wrap = h('div', { class: 'code-block' });
     pre.replaceWith(wrap);
@@ -78,12 +82,15 @@ function resultText(content) {
 }
 
 export class Transcript {
-  constructor(chatId, { onAnswer, onEdit, onLoadFull, onChange, where, loading }) {
+  constructor(chatId, { onAnswer, onEdit, onLoadFull, onOlder, onChange, where, loading }) {
     this.chatId = chatId;
     this.where = where; // category name shown on an empty new chat
     this.onAnswer = onAnswer;
     this.onEdit = onEdit; // (uuid, text): send an edited message again
     this.onLoadFull = onLoadFull; // the chat continued from a summary: load its full history instead
+    this.onOlder = onOlder; // (uuid): ask for the history before this message (a long chat opens with its end)
+    this.more = null;         // the uuid the shown history starts at, while there's more before it
+    this.moreEl = null;       // the "earlier messages" row at the top
     this.onChange = onChange || (() => {});
     this.el = h('div', { class: 'transcript-inner' });
     this.tools = new Map();   // tool_use_id -> { el, status, body, sub, name, input, done, task }
@@ -135,6 +142,14 @@ export class Transcript {
     return this.turn.body;
   }
 
+  // The turn Nova was writing is over: the pictures and videos it made show under it (media.js).
+  endTurn() {
+    if (this.turn?.media?.length) showTurnMedia(this.chatId, this.turn.body, this.turn.media);
+    this.turn = null;
+  }
+
+  noteMedia(paths) { if (this.turn && paths.length) (this.turn.media ??= []).push(...paths); }
+
   // Into the current turn if there is one, else on its own.
   appendInTurn(node) {
     if (this.turn) { this.turn.body.append(node); this.onChange(); } else this.append(node);
@@ -147,7 +162,7 @@ export class Transcript {
   // below whatever Nova is still writing, until placeQueued moves it to where Nova read it.
   addUser(text, files = [], at = Date.now(), uuid = null, queued = null) {
     if (queued && this.el.querySelector(`.turn-user[data-uuid="${CSS.escape(uuid)}"]`)) return; // replayed on reopen
-    if (!queued) this.turn = null;
+    if (!queued) this.endTurn();
     else if (!this.queue?.isConnected) { this.queue = h('div', { class: 'queued-list' }); this.append(this.queue); }
     const { el, head, body } = this.startTurn('user', at, queued ? this.queue : null);
     if (queued) {
@@ -207,7 +222,7 @@ export class Transcript {
   // the link. Everything above stays readable.
   addContinued(canLoad = true) {
     for (const old of this.el.querySelectorAll('.continued-load')) old.remove();
-    this.turn = null;
+    this.endTurn();
     const load = canLoad && this.onLoadFull ? h('span', { class: 'continued-load' }, '· ',
       h('button', { type: 'button', onclick: () => this.onLoadFull() }, 'Load full history')) : null;
     this.append(h('div', { class: 'continued', role: 'note' }, h('span', {}, 'Continued from summary'), load));
@@ -218,7 +233,7 @@ export class Transcript {
   // new version brings its own.
   rewind(uuid) {
     const from = [...this.el.querySelectorAll('.turn-user')].find((t) => t.dataset.uuid === uuid);
-    if (!from) return;
+    if (!from) return false; // not shown: an earlier chunk of a long chat, so chats.js reopens it
     if (from.previousElementSibling?.classList.contains('continued')) from.previousElementSibling.remove();
     while (from.nextSibling) from.nextSibling.remove();
     from.remove();
@@ -238,7 +253,7 @@ export class Transcript {
     el.classList.remove('queued');
     el.querySelector('.turn-queued')?.remove();
     this.live = null;
-    this.turn = null;
+    this.endTurn();
     this.append(el);
     if (!this.queue.children.length) { this.queue.remove(); this.queue = null; }
   }
@@ -281,7 +296,7 @@ export class Transcript {
   renderContent(content, container) {
     for (const block of content || []) {
       if (block.type === 'text' && block.text?.trim()) {
-        const div = h('div', { class: 'prose' }); setProse(div, block.text); container.append(div);
+        const div = h('div', { class: 'prose' }); setProse(div, block.text, this.chatId); container.append(div);
       } else if (block.type === 'thinking' && block.thinking) {
         container.append(this.makeThinking(block.thinking).el);
       } else if (block.type === 'redacted_thinking') {
@@ -306,6 +321,7 @@ export class Transcript {
         if (block.is_error) t.el.classList.add('error');
       }
       const text = resultText(block.content);
+      if (!LOOK_ONLY.has(t.name)) this.noteMedia(mediaPaths(text));
       if (text) t.body.append(h('pre', {}, text.length > 20000 ? text.slice(0, 20000) + '\n…' : text));
     }
     this.onChange();
@@ -357,7 +373,15 @@ export class Transcript {
   // Final assistant message replaces whatever was streamed for it.
   handleAssistant(msg, parentId) {
     const content = msg.message?.content || [];
+    // Files it names count for the turn, once there is one (a saved reply starts its turn below).
+    const noteFiles = () => {
+      for (const b of content) {
+        if (b.type === 'text') this.noteMedia(mediaPaths(b.text));
+        else if (b.type === 'tool_use') this.noteMedia(inputPaths(b.name, b.input));
+      }
+    };
     if (parentId) {
+      noteFiles();
       const parent = this.tools.get(parentId);
       if (parent?.sub) { this.renderContent(content, parent.sub); this.onChange(); }
       // A sub-agent calling a tool shows as a burst of activity on its presence row.
@@ -371,6 +395,7 @@ export class Transcript {
     this.renderContent(content, el);
     if (this.live) { this.live.el.replaceWith(el); this.live = null; this.onChange(); }
     else { this.assistantBody(whenOf(msg) || Date.now()).append(el); this.onChange(); }
+    noteFiles();
     const running = [...this.tools.values()].find((t) => !t.done);
     if (running) this.setActivity('tool', toolLabel(running.name));
   }
@@ -400,7 +425,7 @@ export class Transcript {
         if (msg.num_turns > 1) bits.push(`${msg.num_turns} steps`);
         if (msg.subtype && msg.subtype !== 'success') bits.push(msg.subtype.replace(/_/g, ' '));
         this.appendInTurn(h('div', { class: 'turn-meta' }, bits.join(', ')));
-        this.turn = null;
+        this.endTurn();
         break;
       }
       case 'system':
@@ -480,7 +505,9 @@ export class Transcript {
   }
 
   // ---- Saved history ---------------------------------------------------
-  loadHistory(messages) {
+  // more: the uuid the messages start at when the chat has earlier ones (server chat/chats.js
+  // chunkBefore), which the row at the top asks for.
+  loadHistory(messages, more = null) {
     this.tools.clear();
     this.tasks.clear();
     this.ended = [];
@@ -488,7 +515,73 @@ export class Transcript {
     this.queue = null;
     this.el.replaceChildren();
     this.empty = true;
+    this.moreEl = null;
+    this.start = messages[0]?.uuid || null; // where the shown history begins, for a reopen to keep
     if (!messages.length) { this.showEmpty(); return; }
+    this.replay(messages);
+    this.endTurn();
+    this.finishTools(this.tools.keys());
+    this.setMore(more);
+  }
+
+  // An earlier chunk of a long chat, put above what's shown. It's built in a detached element
+  // with the turn state put aside, so the live end of the chat carries on as it was.
+  prependHistory(messages, more = null) {
+    const keep = { el: this.el, turn: this.turn, live: this.live, queue: this.queue, empty: this.empty, onChange: this.onChange };
+    const known = new Set(this.tools.keys());
+    Object.assign(this, { el: h('div'), turn: null, live: null, queue: null, empty: false, onChange: () => {} });
+    try {
+      this.replay(messages);
+      this.endTurn();
+    } finally {
+      const chunk = document.createDocumentFragment();
+      chunk.append(...this.el.childNodes);
+      Object.assign(this, keep);
+      this.el.insertBefore(chunk, this.moreEl?.isConnected ? this.moreEl.nextSibling : this.el.firstChild);
+    }
+    this.finishTools([...this.tools.keys()].filter((id) => !known.has(id)));
+    this.start = messages[0]?.uuid || this.start;
+    this.setMore(more);
+  }
+
+  // Saved tool calls that never got a result.
+  finishTools(ids) {
+    for (const id of ids) {
+      const t = this.tools.get(id);
+      if (t && !t.done) { t.done = true; t.status.textContent = 'no result'; t.status.className = 'tool-status'; }
+    }
+  }
+
+  // The row at the top of a long chat: it loads the chunk before as it scrolls into view, or
+  // when pressed. Gone once the chat's start is shown.
+  setMore(more) {
+    this.more = more;
+    this.loadingOlder = false;
+    if (!more || !this.onOlder) { this.moreEl?.remove(); this.moreEl = null; this.watchMore?.disconnect(); return; }
+    if (!this.moreEl) {
+      const button = h('button', { type: 'button', onclick: () => this.loadOlder() }, 'Show earlier messages');
+      this.moreEl = h('div', { class: 'history-more' }, button);
+      this.watchMore = new IntersectionObserver((seen) => { if (seen.some((e) => e.isIntersecting)) this.loadOlder(); },
+        { root: document.getElementById('transcript'), rootMargin: '800px 0px 0px 0px' });
+      this.watchMore.observe(this.moreEl);
+    }
+    this.moreEl.firstChild.disabled = false;
+    this.moreEl.firstChild.textContent = 'Show earlier messages';
+    if (this.el.firstChild !== this.moreEl) this.el.prepend(this.moreEl);
+    // Observing afresh reports at once, so a chunk too short to fill the view loads the next.
+    this.watchMore.unobserve(this.moreEl);
+    this.watchMore.observe(this.moreEl);
+  }
+
+  loadOlder() {
+    if (!this.more || this.loadingOlder || !this.el.isConnected) return;
+    this.loadingOlder = true;
+    this.moreEl.firstChild.disabled = true;
+    this.moreEl.firstChild.textContent = 'Loading earlier messages…';
+    this.onOlder(this.more);
+  }
+
+  replay(messages) {
     for (const m of messages) {
       const content = m.message?.content;
       if (m.type === 'nova_continued') this.addContinued(m.canLoad);
@@ -508,7 +601,6 @@ export class Transcript {
         }
       } else if (m.type === 'user' && Array.isArray(content)) this.attachResults(content);
     }
-    for (const t of this.tools.values()) if (!t.done) { t.done = true; t.status.textContent = 'no result'; t.status.className = 'tool-status'; }
   }
 
   // ---- Permission prompts and questions -------------------------------
